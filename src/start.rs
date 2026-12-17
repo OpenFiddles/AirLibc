@@ -30,8 +30,6 @@ pub extern "C" fn __cxa_atexit(func: Option<extern "C" fn()>, _arg: *mut u8, _ds
 
 #[no_mangle]
 pub extern "C" fn on_exit(func: Option<extern "C" fn(i32, *mut u8)>, _arg: *mut u8) -> i32 {
-    // Keep the simple atexit path; on_exit callbacks with arguments are rare
-    // and are not needed by the C library surface yet.
     let _ = func;
     -1
 }
@@ -57,7 +55,6 @@ pub extern "C" fn exit(code: i32) -> ! {
 #[no_mangle]
 pub extern "C" fn abort() -> ! {
     unsafe {
-        // SIGABRT = 6
         sys::kill(sys::getpid(), 6);
         sys::exit_group(134)
     }
@@ -68,6 +65,59 @@ extern "C" {
     fn __init_array_end();
 }
 
+#[repr(C)]
+struct TlsPhdr {
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_paddr: u64,
+    p_filesz: u64,
+    p_memsz: u64,
+    p_align: u64,
+}
+
+/// Set up the static TLS block and the x86_64 thread pointer (FS base) so
+/// Rust `std` and other code that uses `%fs:` thread-local storage works.
+unsafe fn init_tls() {
+    let phdr = crate::stdcompat::getauxval(3) as *const TlsPhdr;
+    let phnum = crate::stdcompat::getauxval(5) as usize;
+    let phent = crate::stdcompat::getauxval(4) as usize;
+    if phdr.is_null() || phent == 0 {
+        return;
+    }
+    let mut tls: *const TlsPhdr = core::ptr::null();
+    for i in 0..phnum {
+        let p = (phdr as *const u8).add(i * phent) as *const TlsPhdr;
+        if (*p).p_type == 7 {
+            tls = p;
+            break;
+        }
+    }
+    if tls.is_null() || (*tls).p_memsz == 0 {
+        return;
+    }
+    let memsz = ((*tls).p_memsz as usize + 15) & !15usize;
+    let tcb_size = 128usize;
+    let total = memsz + tcb_size;
+    let block = sys::mmap(
+        core::ptr::null_mut(),
+        total,
+        sys::PROT_READ | sys::PROT_WRITE,
+        sys::MAP_PRIVATE | sys::MAP_ANONYMOUS,
+        -1,
+        0,
+    );
+    if block == sys::MAP_FAILED {
+        return;
+    }
+    core::ptr::write_bytes(block, 0, total);
+    core::ptr::copy_nonoverlapping((*tls).p_vaddr as *const u8, block, (*tls).p_filesz as usize);
+    let tcb = block.add(memsz);
+    *(tcb as *mut usize) = tcb as usize;
+    let _ = sys::sc(158, 0x1002, tcb as usize, 0, 0, 0, 0);
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn __airlibc_enter(
     main: MainFn,
@@ -76,10 +126,11 @@ pub unsafe extern "C" fn __airlibc_enter(
     envp: *const *const u8,
 ) -> ! {
     environ = envp as *mut *const u8;
+    crate::stdcompat::init_auxv(envp);
+    init_tls();
     crate::__air_things_init();
     crate::stdio::__air_stdio_init();
 
-    // C constructors registered by the linker in .init_array.
     let mut p = __init_array_start as usize;
     let end = __init_array_end as usize;
     while p < end {

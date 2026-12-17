@@ -44,6 +44,8 @@ pub mod dl;
 pub mod net;
 #[path = "misc.rs"]
 pub mod misc;
+#[path = "stdcompat.rs"]
+pub mod stdcompat;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
