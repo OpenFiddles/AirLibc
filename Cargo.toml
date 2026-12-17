@@ -1,0 +1,29 @@
+[package]
+name = "airlibc"
+version = "0.1.0"
+edition = "2021"
+description = "AirLibc: the Rust C runtime and libc replacement for FlairiumOS"
+license = "MIT"
+repository = "https://github.com/OpenFiddles/AirLibc"
+
+[lib]
+name = "airlibc"
+path = "src/lib.rs"
+crate-type = ["staticlib", "rlib"]
+
+[[bin]]
+name = "airlibc-build"
+path = "src/bin/build.rs"
+
+[[bin]]
+name = "airlibc-test"
+path = "src/bin/test.rs"
+
+[profile.release]
+opt-level = 2
+lto = false
+panic = "abort"
+debug = false
+
+[profile.dev]
+panic = "abort"
