@@ -1,0 +1,23 @@
+name: expand-source
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: write
+jobs:
+  expand:
+    if: ${{ !contains(github.event.head_commit.message, 'Expand AirLibc source tree') }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and expand source archive
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --max-time 120 "https://tmpfiles.org/dl/1797548893.db27231623ba175b/wbAVGZDqjcVz/airlibc.tar.gz" -o /tmp/src.tar.gz
+          tar -xzf /tmp/src.tar.gz -C .
+          rm -f .github/workflows/expand-source.yml
+          git config user.name "OpenFiddles"
+          git config user.email "openfiddles@users.noreply.github.com"
+          git add -A
+          git commit -m "Expand AirLibc source tree"
+          git push origin HEAD:main
