@@ -50,6 +50,48 @@ static mut DL_ERR: [u8; 256] = [0; 256];
 static mut MAIN_LOADED: bool = false;
 static mut MAIN_MOD: *mut Module = core::ptr::null_mut();
 
+// Hook table installed by ld-airlibc.so when this library runs dynamically.
+// In static binaries there are no hooks and the built-in loader below is used.
+type OpenFn = unsafe extern "C" fn(*const u8, i32) -> *mut u8;
+type SymFn = unsafe extern "C" fn(*mut u8, *const u8) -> *mut u8;
+type CloseFn = unsafe extern "C" fn(*mut u8) -> i32;
+type ErrorFn = unsafe extern "C" fn() -> *mut u8;
+type TlsFn = unsafe extern "C" fn(*const TlsIndex) -> *mut u8;
+static mut HOOK_OPEN: Option<OpenFn> = None;
+static mut HOOK_SYM: Option<SymFn> = None;
+static mut HOOK_CLOSE: Option<CloseFn> = None;
+static mut HOOK_ERROR: Option<ErrorFn> = None;
+static mut HOOK_TLS: Option<TlsFn> = None;
+
+#[repr(C)]
+pub struct TlsIndex {
+    pub ti_module: u64,
+    pub ti_offset: u64,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __tls_get_addr(ti: *const TlsIndex) -> *mut u8 {
+    if let Some(f) = HOOK_TLS {
+        return f(ti);
+    }
+    core::ptr::null_mut()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn __airlibc_set_dl_hooks(
+    open: OpenFn,
+    sym: SymFn,
+    close: CloseFn,
+    error: ErrorFn,
+    tls: TlsFn,
+) {
+    HOOK_OPEN = Some(open);
+    HOOK_SYM = Some(sym);
+    HOOK_CLOSE = Some(close);
+    HOOK_ERROR = Some(error);
+    HOOK_TLS = Some(tls);
+}
+
 unsafe fn set_error(msg: &[u8]) {
     let n = if msg.len() > 255 { 255 } else { msg.len() };
     memcpy(DL_ERR.as_mut_ptr(), msg.as_ptr(), n);
@@ -177,6 +219,11 @@ unsafe fn str_at(base: *const u8, max: usize, off: usize) -> *const u8 {
 }
 
 pub unsafe fn __air_dl_init() {
+    // When a dynamic linker is running the process, it owns the global
+    // module scope; do not parse the main executable separately.
+    if HOOK_OPEN.is_some() {
+        return;
+    }
     // Load the main executable's symbol tables once, so shared objects can
     // resolve against the program that dlopen'd them.
     if MAIN_LOADED {
@@ -669,6 +716,9 @@ unsafe fn resolve_sym_index(m: *mut Module, idx: usize) -> Option<u64> {
 
 #[no_mangle]
 pub unsafe extern "C" fn dlopen(filename: *const u8, flags: i32) -> *mut u8 {
+    if let Some(f) = HOOK_OPEN {
+        return f(filename, flags);
+    }
     __air_dlopen(filename, flags)
 }
 
@@ -676,6 +726,9 @@ pub unsafe extern "C" fn dlopen(filename: *const u8, flags: i32) -> *mut u8 {
 pub unsafe extern "C" fn dlsym(handle: *mut u8, symbol: *const u8) -> *mut u8 {
     if symbol.is_null() {
         return core::ptr::null_mut();
+    }
+    if let Some(f) = HOOK_SYM {
+        return f(handle, symbol);
     }
     __air_dl_init();
     if handle.is_null() || handle == RTLD_NEXT {
@@ -702,6 +755,9 @@ pub unsafe extern "C" fn dlsym(handle: *mut u8, symbol: *const u8) -> *mut u8 {
 
 #[no_mangle]
 pub unsafe extern "C" fn dlclose(handle: *mut u8) -> i32 {
+    if let Some(f) = HOOK_CLOSE {
+        return f(handle);
+    }
     if handle.is_null() {
         return 0;
     }
@@ -719,6 +775,9 @@ pub unsafe extern "C" fn dlclose(handle: *mut u8) -> i32 {
 
 #[no_mangle]
 pub unsafe extern "C" fn dlerror() -> *mut u8 {
+    if let Some(f) = HOOK_ERROR {
+        return f();
+    }
     if DL_ERR[0] == 0 {
         return core::ptr::null_mut();
     }
