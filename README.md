@@ -61,16 +61,47 @@ cargo run --release --bin airlibc-build
 
 This writes:
 
-- `out/libairlibc.a` - the runtime
-- `out/crt1.o` - the process entry point
+- `out/libairlibc.a` - the static runtime
+- `out/libairlibc.so` - the same ABI as a shared library
+- `out/crt1.o` - the static process entry point
+- `out/crt1_dyn.o` - the dynamic process entry point
+- `out/ld-airlibc.so` - the Rust ELF64 dynamic linker interpreter
 - `out/include/` - the C headers
+- `target/release/airlibc-gcc` - C toolchain wrapper (dynamic by default, `--static`)
+- `target/release/airlibc-rustc` - Rust toolchain wrapper (links dynamically)
 
 ## Link a C program against AirLibc
+
+Static (unchanged):
 
 ```sh
 gcc -nostdlib -static -no-pie -fno-stack-protector -fno-builtin \
     -I out/include hello.c out/crt1.o out/libairlibc.a \
     "$(gcc -print-libgcc-file-name)" -o hello
+```
+
+Dynamic, with the AirLibc toolchain wrapper:
+
+```sh
+target/release/airlibc-gcc --dynamic -O2 hello.c -o hello
+# or explicitly:
+gcc -nostdlib -fPIE -pie -fno-stack-protector -fno-builtin -O2 \
+    -I out/include hello.c out/crt1_dyn.o -L out -lairlibc \
+    -Wl,--dynamic-linker=/lib/ld-airlibc.so -Wl,-rpath,/usr/lib/airlibc -o hello
+```
+
+Install `out/ld-airlibc.so` as `/lib/ld-airlibc.so` and `out/libairlibc.so`
+as `/usr/lib/airlibc/libairlibc.so`. The interpreter handles `PT_INTERP`,
+`PT_DYNAMIC`, `DT_NEEDED`, RELATIVE/GLOB_DAT/JUMP_SLOT/COPY/IRELATIVE/TLS
+relocations, RELR, symbol versions (`DT_VERNEED`/`DT_VERDEF`), constructors and
+destructors, static TLS and `__tls_get_addr`, and `dlopen`/`dlsym`/`dlclose`.
+The dynamic linker is pure Rust (`src/ld.rs`) with a small assembly bootstrap
+that self-relocates before calling into Rust.
+
+Rust `std` programs can link dynamically with the Rust wrapper:
+
+```sh
+target/release/airlibc-rustc --edition=2021 -O -C panic=abort hello.rs -o hello
 ```
 
 Headers are intentionally minimal and match the x86_64 Linux ABI that
@@ -107,9 +138,10 @@ It currently proves:
 - Architecture: x86_64 Linux ABI only.
 - ABI: targets the Linux kernel syscall ABI; it is not a glibc ABI clone.
   Programs that need glibc-only symbols or internal structures need porting.
-- Dynamic linking: `dlopen` loads shared objects into the process. A standalone
-  `PT_INTERP` dynamic linker (`/lib/ld-airlibc.so.1`) for launching dynamically
-  linked executables is not implemented yet; link executables statically.
+- Dynamic linking: `/lib/ld-airlibc.so` is the `PT_INTERP` interpreter and
+  `libairlibc.so` is the shared C runtime. The loader uses a static TLS area
+  (1 MiB reserved) and keeps `dlclose`d pages mapped. Programs built for glibc
+  or musl ABI internals that AirLibc does not implement still need porting.
 - DNS: A records and `/etc/hosts` today; AAAA over DNS and search lists are
   not parsed yet. `gethostbyname`/`getaddrinfo` return IPv4 results.
 - `dlclose` removes the module from the symbol scope but does not unmap pages.

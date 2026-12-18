@@ -46,6 +46,8 @@ pub mod net;
 pub mod misc;
 #[path = "stdcompat.rs"]
 pub mod stdcompat;
+#[path = "stdcompat2.rs"]
+pub mod stdcompat2;
 
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
@@ -63,8 +65,27 @@ pub extern "C" fn __airlibc_panic() -> ! {
     unsafe { crate::sys::exit_group(134) }
 }
 
+static mut THINGS_INITED: bool = false;
+
 /// One-time library setup called from `__airlibc_enter` before main.
 pub unsafe fn __air_things_init() {
+    if THINGS_INITED {
+        return;
+    }
+    THINGS_INITED = true;
     crate::pthread::__air_pthread_init();
     crate::dl::__air_dl_init();
 }
+
+/// Shared-library constructor: initialise libc state before any user
+/// constructors run under ld-airlibc.so. Idempotent with __airlibc_enter.
+extern "C" fn __airlibc_shared_init() {
+    unsafe {
+        crate::__air_things_init();
+        crate::stdio::__air_stdio_init();
+    }
+}
+
+#[used]
+#[link_section = ".init_array"]
+static AIRLIBC_INIT_ARRAY: extern "C" fn() = __airlibc_shared_init;

@@ -142,3 +142,22 @@ pub unsafe extern "C" fn __airlibc_enter(
     let code = main(argc, argv, envp);
     exit(code)
 }
+
+/// Entry used by crt1_dyn.o for dynamically linked programs. The dynamic
+/// linker already ran constructors and set up TLS; this only finishes libc
+/// initialisation and calls `main`.
+#[no_mangle]
+pub unsafe extern "C" fn __airlibc_enter_dyn(
+    main: MainFn,
+    argc: i32,
+    argv: *const *const u8,
+    envp: *const *const u8,
+) -> ! {
+    environ = envp as *mut *const u8;
+    crate::stdcompat::init_auxv(envp);
+    crate::__air_things_init();
+    crate::stdio::__air_stdio_init();
+
+    let code = main(argc, argv, envp);
+    exit(code)
+}

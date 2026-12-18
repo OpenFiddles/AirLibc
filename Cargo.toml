@@ -19,6 +19,14 @@ path = "src/bin/build.rs"
 name = "airlibc-test"
 path = "src/bin/test.rs"
 
+[[bin]]
+name = "airlibc-gcc"
+path = "src/bin/gcc.rs"
+
+[[bin]]
+name = "airlibc-rustc"
+path = "src/bin/rustc.rs"
+
 [profile.release]
 opt-level = 2
 lto = false
