@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo build --release --locked
+      # No `cargo test`: the crate is #![no_std] and defines the C runtime
+      # symbols itself, which collide with the std test harness. The
+      # airlibc-test binary below is the real suite.
+      - name: C ABI test suite (real C programs against AirLibc only)
+        run: cargo run --release --locked --bin airlibc-test

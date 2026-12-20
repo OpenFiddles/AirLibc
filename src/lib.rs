@@ -49,6 +49,9 @@ pub mod stdcompat;
 #[path = "stdcompat2.rs"]
 pub mod stdcompat2;
 
+// Under `cargo test` the std test harness provides panic_impl; defining
+// ours too is a duplicate-lang-item error (E0152), so gate it out there.
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     unsafe {
@@ -57,6 +60,7 @@ fn panic(_info: &PanicInfo) -> ! {
     }
 }
 
+#[cfg(not(test))]
 #[no_mangle]
 pub extern "C" fn rust_eh_personality() {}
 

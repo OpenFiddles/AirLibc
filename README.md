@@ -114,6 +114,11 @@ must not use glibc-only features.
 cargo run --release --bin airlibc-test
 ```
 
+`cargo test` is not supported: AirLibc is `#![no_std]` and defines the C
+runtime symbols itself (`open`, `malloc`, ...), which collide with the std
+unit-test harness. The `airlibc-test` binary above is the real suite, and CI
+(`.github/workflows/ci.yml`) runs it on every push to main.
+
 The test runner writes real C programs to `target/airlibc-tests`, compiles
 them with `gcc -nostdlib` against AirLibc only (no system libc), and runs them.
 It currently proves:

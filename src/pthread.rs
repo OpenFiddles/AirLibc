@@ -5,7 +5,7 @@ use crate::errno::*;
 use crate::malloc::{calloc, free, malloc};
 use crate::sys;
 use crate::sys::sc;
-use core::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 pub const CLONE_VM: usize = 0x100;
 pub const CLONE_FS: usize = 0x200;
@@ -13,18 +13,22 @@ pub const CLONE_FILES: usize = 0x400;
 pub const CLONE_SIGHAND: usize = 0x800;
 pub const CLONE_THREAD: usize = 0x10000;
 pub const CLONE_SYSVSEM: usize = 0x40000;
+pub const CLONE_CHILD_SETTID: usize = 0x01000000;
+pub const CLONE_CHILD_CLEARTID: usize = 0x00200000;
 
 const FUTEX_WAIT: usize = 0;
 const FUTEX_WAKE: usize = 1;
 
 unsafe fn futex_wait(addr: *const AtomicI32, val: i32) {
-    let ts = sys::Timespec { tv_sec: 0, tv_nsec: 0 };
+    // NULL timeout: block until woken. A {0,0} timeout returns ETIMEDOUT
+    // immediately, turning every wait (join/mutex/cond) into a busy-spin
+    // that starves the threads it is waiting for on small machines.
     let _ = sc(
         sys::SYS_FUTEX,
         addr as usize,
         FUTEX_WAIT,
         val as usize,
-        &ts as *const _ as usize,
+        0,
         0,
         0,
     );
@@ -37,6 +41,12 @@ pub const PTHREAD_KEYS_MAX: usize = 64;
 
 pub struct Thread {
     pub tid: i64,
+    // Kernel writes the tid here before the child runs (CLONE_CHILD_SETTID)
+    // and clears it to 0 + futex-wakes it when the child exits
+    // (CLONE_CHILD_CLEARTID). join waits for 0 before freeing the stack:
+    // the done flag alone races, because the thread sets it and only then
+    // calls _exit on the very stack join would unmap.
+    pub ctid: AtomicI32,
     pub func: Option<extern "C" fn(*mut u8) -> *mut u8>,
     pub arg: *mut u8,
     pub retval: *mut u8,
@@ -50,12 +60,29 @@ pub struct Thread {
 }
 
 static mut THREADS: *mut Thread = core::ptr::null_mut();
+// Guards THREADS list structure: create inserts, join unlinks+frees, and
+// current() traverses from any thread. Without it those race each other.
+static THREADS_LOCK: AtomicBool = AtomicBool::new(false);
+unsafe fn threads_lock() {
+    while THREADS_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
+    }
+}
+unsafe fn threads_unlock() {
+    THREADS_LOCK.store(false, Ordering::Release);
+}
 static KEYS: [AtomicI32; PTHREAD_KEYS_MAX] = [const { AtomicI32::new(0) }; PTHREAD_KEYS_MAX];
-static KEY_DTORS: [AtomicU32; PTHREAD_KEYS_MAX] = [const { AtomicU32::new(0) }; PTHREAD_KEYS_MAX];
+// Destructor fn pointers are full-width: storing them in u32 truncates
+// the address on x86_64 and segfaults when a destructor is set.
+static KEY_DTORS: [AtomicUsize; PTHREAD_KEYS_MAX] = [const { AtomicUsize::new(0) }; PTHREAD_KEYS_MAX];
 static mut MAIN_TLS: [usize; PTHREAD_KEYS_MAX] = [0; PTHREAD_KEYS_MAX];
 static MAIN_DONE: AtomicI32 = AtomicI32::new(2);
 static mut MAIN_THREAD: Thread = Thread {
     tid: 0,
+    ctid: AtomicI32::new(0),
     func: None,
     arg: core::ptr::null_mut(),
     retval: core::ptr::null_mut(),
@@ -81,8 +108,8 @@ __air_clone:
     mov [rdx], rdi
     mov [rdx+8], rsi
     mov rsi, rdx            /* stack for child */
-    mov r10, r9             /* ctid */
-    mov r9, r8              /* ptid */
+    mov r10, r9             /* ctid (clone arg 4) */
+    mov rdx, r8             /* ptid (clone arg 3) */
     mov rdi, rcx            /* flags */
     xor r8d, r8d            /* tls = 0 */
     mov eax, 56             /* SYS_clone */
@@ -123,19 +150,27 @@ unsafe fn current() -> *mut Thread {
     if tid as i64 == (*main).tid {
         return main;
     }
+    threads_lock();
     let mut p = THREADS;
+    let mut found = main;
     while !p.is_null() {
         if (*p).tid == tid as i64 {
-            return p;
+            found = p;
+            break;
         }
         p = (*p).next;
     }
-    main
+    threads_unlock();
+    found
 }
 
 extern "C" fn thread_trampoline(arg: *mut u8) -> *mut u8 {
   unsafe {
     let t = arg as *mut Thread;
+    // The parent stores tid only after clone returns; a fast child calling
+    // pthread_self/setspecific before that would not find itself in the
+    // thread list and would be mistaken for the main thread.
+    (*t).tid = sys::gettid_raw() as i64;
     let func = (*t).func.take();
     let farg = (*t).arg;
     let rv = if let Some(f) = func { f(farg) } else { core::ptr::null_mut() };
@@ -147,7 +182,7 @@ extern "C" fn thread_trampoline(arg: *mut u8) -> *mut u8 {
             (*t).tls[i] = 0;
             let d = KEY_DTORS[i].load(Ordering::Relaxed);
             if d != 0 {
-                let f: extern "C" fn(*mut u8) = core::mem::transmute(d as usize);
+                let f: extern "C" fn(*mut u8) = core::mem::transmute(d);
                 f(v as *mut u8);
             }
         }
@@ -191,25 +226,45 @@ pub unsafe extern "C" fn pthread_create(
     (*t).joinable.store(1, Ordering::Relaxed);
     (*t).stack = stack;
     (*t).stack_size = stack_size;
+    threads_lock();
+    (*t).next = THREADS;
+    THREADS = t;
+    threads_unlock();
     let stack_top = ((stack as usize + stack_size) & !15usize) as *mut u8;
-    let flags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM;
+    let flags = CLONE_VM
+        | CLONE_FS
+        | CLONE_FILES
+        | CLONE_SIGHAND
+        | CLONE_THREAD
+        | CLONE_SYSVSEM
+        | CLONE_CHILD_SETTID
+        | CLONE_CHILD_CLEARTID;
+    let ctid_addr = &(*t).ctid as *const AtomicI32 as usize;
     let tid = __air_clone(
         thread_trampoline as usize,
         t as usize,
         stack_top as usize,
         flags,
-        0,
-        0,
+        ctid_addr,
+        ctid_addr,
     );
     if tid < 0 {
+        threads_lock();
+        let mut pp: *mut *mut Thread = &raw mut THREADS;
+        while !(*pp).is_null() {
+            if *pp == t {
+                *pp = (*t).next;
+                break;
+            }
+            pp = &mut (*(*pp)).next;
+        }
+        threads_unlock();
         free(t as *mut u8);
         sys::munmap(stack, stack_size);
         set_errno((-tid) as i32);
         return EAGAIN;
     }
     (*t).tid = tid;
-    (*t).next = THREADS;
-    THREADS = t;
     if !thread.is_null() {
         *thread = t;
     }
@@ -224,10 +279,21 @@ pub unsafe extern "C" fn pthread_join(th: pthread_t, retval: *mut *mut u8) -> i3
     while (*th).done.load(Ordering::Acquire) == 0 {
         futex_wait(&(*th).done, 0);
     }
+    // done is set before the thread's final _exit; freeing its stack now
+    // would unmap the stack it is still running on. The kernel clears ctid
+    // (and futex-wakes it) only once the thread has really exited.
+    loop {
+        let v = (*th).ctid.load(Ordering::Acquire);
+        if v == 0 {
+            break;
+        }
+        futex_wait(&(*th).ctid, v);
+    }
     if !retval.is_null() {
         *retval = (*th).retval;
     }
     // unlink
+    threads_lock();
     let mut pp: *mut *mut Thread = &raw mut THREADS;
     while !(*pp).is_null() {
         if *pp == th {
@@ -236,6 +302,7 @@ pub unsafe extern "C" fn pthread_join(th: pthread_t, retval: *mut *mut u8) -> i3
         }
         pp = &mut (*(*pp)).next;
     }
+    threads_unlock();
     if !(*th).stack.is_null() {
         sys::munmap((*th).stack, (*th).stack_size);
     }
@@ -775,7 +842,7 @@ pub unsafe extern "C" fn pthread_key_create(key: *mut u32, destructor: Option<ex
             .is_ok()
         {
             if let Some(d) = destructor {
-                KEY_DTORS[i].store(d as usize as u32, Ordering::Relaxed);
+                KEY_DTORS[i].store(d as usize, Ordering::Relaxed);
             } else {
                 KEY_DTORS[i].store(0, Ordering::Relaxed);
             }
